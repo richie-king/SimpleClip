@@ -1,435 +1,215 @@
 import AppKit
 import CryptoKit
 
-enum HistoryKind: String, Codable {
-    case text
-    case image
-    case file
-}
+enum HistoryKind: String, Codable { case text, image, file }
 
 struct HistoryItem: Codable, Equatable {
-    let id: UUID
-    let kind: HistoryKind
-    /// 文本记录的正文；图片记录保存一句可搜索的描述；文件记录保存文件名。
-    let text: String
-    var createdAt: Date
-    let imageDigest: String?
-    let pixelWidth: Int?
-    let pixelHeight: Int?
-    let byteCount: Int?
-    var isPinned: Bool
-    let filePath: String?
+    let id: UUID, kind: HistoryKind, text: String
+    var createdAt: Date, isPinned: Bool
+    let imageDigest: String?, pixelWidth: Int?, pixelHeight: Int?, byteCount: Int?, filePath: String?
 
-    var fileURL: URL? {
-        filePath.map { URL(fileURLWithPath: $0) }
+    var fileURL: URL? { filePath.map(URL.init(fileURLWithPath:)) }
+    var isImage: Bool { kind == .image }
+    var isFile: Bool { kind == .file }
+    var searchableText: String { (isFile && !(filePath ?? "").isEmpty) ? "\(text) \(filePath!)" : text }
+    var preciseTimestamp: String { Self.timestampFormatter.string(from: createdAt) }
+    var listPreview: String { kind == .text ? text.replacingOccurrences(of: "\n", with: " ↵ ").replacingOccurrences(of: "\t", with: " ⇥ ") : text }
+
+    var sizeSummary: String {
+        switch kind {
+        case .image: return "\(pixelWidth ?? 0) × \(pixelHeight ?? 0) · \(ByteCountFormatter.string(fromByteCount: Int64(byteCount ?? 0), countStyle: .file))"
+        case .file: return byteCount.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? "文件"
+        case .text: return "\(text.count) 个字符"
+        }
     }
 
-    enum CodingKeys: String, CodingKey {
-        case id, kind, text, createdAt, imageDigest, pixelWidth, pixelHeight, byteCount
-        case isPinned, filePath
-    }
+    private static let timestampFormatter: DateFormatter = {
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd HH:mm:ss"; return f
+    }()
 
-    init(
-        id: UUID,
-        kind: HistoryKind,
-        text: String,
-        createdAt: Date,
-        imageDigest: String? = nil,
-        pixelWidth: Int? = nil,
-        pixelHeight: Int? = nil,
-        byteCount: Int? = nil,
-        isPinned: Bool = false,
-        filePath: String? = nil
-    ) {
-        self.id = id
-        self.kind = kind
-        self.text = text
-        self.createdAt = createdAt
-        self.imageDigest = imageDigest
-        self.pixelWidth = pixelWidth
-        self.pixelHeight = pixelHeight
-        self.byteCount = byteCount
-        self.isPinned = isPinned
-        self.filePath = filePath
+    init(id: UUID, kind: HistoryKind, text: String, createdAt: Date, imageDigest: String? = nil,
+         pixelWidth: Int? = nil, pixelHeight: Int? = nil, byteCount: Int? = nil, isPinned: Bool = false, filePath: String? = nil) {
+        self.id = id; self.kind = kind; self.text = text; self.createdAt = createdAt; self.isPinned = isPinned
+        self.imageDigest = imageDigest; self.pixelWidth = pixelWidth; self.pixelHeight = pixelHeight; self.byteCount = byteCount; self.filePath = filePath
     }
 
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        id = try container.decode(UUID.self, forKey: .id)
-        text = try container.decode(String.self, forKey: .text)
-        createdAt = try container.decode(Date.self, forKey: .createdAt)
-        kind = try container.decodeIfPresent(HistoryKind.self, forKey: .kind) ?? .text
-        imageDigest = try container.decodeIfPresent(String.self, forKey: .imageDigest)
-        pixelWidth = try container.decodeIfPresent(Int.self, forKey: .pixelWidth)
-        pixelHeight = try container.decodeIfPresent(Int.self, forKey: .pixelHeight)
-        byteCount = try container.decodeIfPresent(Int.self, forKey: .byteCount)
-        isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
-        filePath = try container.decodeIfPresent(String.self, forKey: .filePath)
-    }
-}
-
-/// 固定格式的时间戳，用 POSIX 区域避免跟随系统改成 12 小时制。
-private let preciseTimestampFormatter: DateFormatter = {
-    let formatter = DateFormatter()
-    formatter.locale = Locale(identifier: "en_US_POSIX")
-    formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-    return formatter
-}()
-
-extension HistoryItem {
-    var isImage: Bool { kind == .image }
-    var isFile: Bool { kind == .file }
-
-    var searchableText: String {
-        if isFile, let filePath, !filePath.isEmpty {
-            return "\(text) \(filePath)"
-        }
-        return text
-    }
-
-    var preciseTimestamp: String { preciseTimestampFormatter.string(from: createdAt) }
-
-    /// 列表里的单行摘要，换行和制表符换成可见符号。
-    var listPreview: String {
-        if isImage { return text }
-        if isFile { return text }
-        return text
-            .replacingOccurrences(of: "\n", with: " ↵ ")
-            .replacingOccurrences(of: "\t", with: " ⇥ ")
-    }
-
-    var sizeSummary: String {
-        if isImage {
-            let pixels = "\(pixelWidth ?? 0) × \(pixelHeight ?? 0)"
-            let bytes = ByteCountFormatter.string(
-                fromByteCount: Int64(byteCount ?? 0),
-                countStyle: .file
-            )
-            return "\(pixels) · \(bytes)"
-        }
-        if isFile {
-            guard let bytes = byteCount else { return "文件" }
-            return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
-        }
-        return "\(text.count) 个字符"
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id); text = try c.decode(String.self, forKey: .text); createdAt = try c.decode(Date.self, forKey: .createdAt)
+        kind = try c.decodeIfPresent(HistoryKind.self, forKey: .kind) ?? .text
+        imageDigest = try c.decodeIfPresent(String.self, forKey: .imageDigest); pixelWidth = try c.decodeIfPresent(Int.self, forKey: .pixelWidth)
+        pixelHeight = try c.decodeIfPresent(Int.self, forKey: .pixelHeight); byteCount = try c.decodeIfPresent(Int.self, forKey: .byteCount)
+        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false; filePath = try c.decodeIfPresent(String.self, forKey: .filePath)
     }
 }
 
 final class HistoryStore {
-    static let availableMaximumCounts = [50, 100, 200, 500]
+    struct DeletedRecord { let item: HistoryItem; let imageCapture: ImageCapture? }
 
-    private static let maximumCountDefaultsKey = "MaximumHistoryItemCount"
-    private static let defaultMaximumCount = 100
+    static let availableMaximumCounts = [50, 100, 200, 500]
+    private static let maxCountKey = "MaximumHistoryItemCount"
+    private static let encoder = JSONEncoder(), decoder = JSONDecoder()
 
     private(set) var items: [HistoryItem] = []
+    private(set) var maximumCount: Int
+    let images: ImageVault
     var onChange: (() -> Void)?
 
-    let images: ImageVault
-    private(set) var maximumCount: Int
-
-    private let maximumImageBytes = 20 * 1024 * 1024
-    private let fileURL: URL
-    private let encryptionKey: SymmetricKey?
-
-    private let defaults: UserDefaults
-    private let debounceInterval: TimeInterval
-    private var saveTimer: Timer?
-    private var hasPendingSave = false
+    private let maximumImageBytes = 20 * 1024 * 1024, fileURL: URL, encryptionKey: SymmetricKey?
+    private let defaults: UserDefaults, debounceInterval: TimeInterval
+    private var saveTimer: Timer?, hasPendingSave = false, pinnedCount = 0, textSet: Set<String> = []
 
     convenience init() {
-        let support = FileManager.default.urls(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask
-        ).first!.appendingPathComponent("ClipTiny", isDirectory: true)
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!.appendingPathComponent("ClipTiny", isDirectory: true)
         var key: SymmetricKey?
-        do {
-            key = try KeychainKeyStore.loadOrCreateKey()
-        } catch {
-            key = nil
-            NSLog("ClipTiny 无法访问加密密钥：%@", error.localizedDescription)
-        }
+        do { key = try KeychainKeyStore.loadOrCreateKey() } catch { NSLog("ClipTiny 无法访问加密密钥：%@", error.localizedDescription) }
         self.init(directory: support, key: key, defaults: .standard, debounceInterval: 0.5)
     }
 
-    /// 显式提供存储依赖，让测试不访问用户历史、偏好设置和钥匙串。默认 debounceInterval 为 0 确保同步落盘。
-    init(
-        directory: URL,
-        key: SymmetricKey?,
-        defaults: UserDefaults,
-        debounceInterval: TimeInterval = 0.0
-    ) {
-        self.defaults = defaults
-        self.debounceInterval = debounceInterval
-        let savedMaximumCount = defaults.integer(forKey: Self.maximumCountDefaultsKey)
-        maximumCount = Self.availableMaximumCounts.contains(savedMaximumCount)
-            ? savedMaximumCount
-            : Self.defaultMaximumCount
-        try? FileManager.default.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        fileURL = directory.appendingPathComponent("history.enc")
-        encryptionKey = key
-        images = ImageVault(
-            directory: directory.appendingPathComponent("images", isDirectory: true),
-            key: key
-        )
+    init(directory: URL, key: SymmetricKey?, defaults: UserDefaults, debounceInterval: TimeInterval = 0.0) {
+        self.defaults = defaults; self.debounceInterval = debounceInterval
+        let saved = defaults.integer(forKey: Self.maxCountKey)
+        maximumCount = Self.availableMaximumCounts.contains(saved) ? saved : 100
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        fileURL = directory.appendingPathComponent("history.enc"); encryptionKey = key
+        images = ImageVault(directory: directory.appendingPathComponent("images", isDirectory: true), key: key)
         load()
     }
 
-    deinit {
-        flushSync()
-    }
+    deinit { flushSync() }
 
     func setMaximumCount(_ count: Int) {
-        guard Self.availableMaximumCounts.contains(count) else { return }
-        guard count != maximumCount else { return }
-
-        maximumCount = count
-        defaults.set(count, forKey: Self.maximumCountDefaultsKey)
-        trim()
-        save(immediate: true)
-        onChange?()
+        guard Self.availableMaximumCounts.contains(count), count != maximumCount else { return }
+        maximumCount = count; defaults.set(count, forKey: Self.maxCountKey)
+        trim(); save(immediate: true); onChange?()
     }
 
     func add(_ text: String) {
         guard !text.isEmpty else { return }
-
-        var wasPinned = false
-        if let index = items.firstIndex(where: { $0.kind == .text && $0.text == text }) {
-            wasPinned = items.remove(at: index).isPinned
-        }
-
-        let newItem = HistoryItem(
-            id: UUID(),
-            kind: .text,
-            text: text,
-            createdAt: Date(),
-            isPinned: wasPinned
-        )
-        items.insert(newItem, at: 0)
-        sortItems()
-        trim()
-        save()
-        onChange?()
+        let pinned = textSet.contains(text) ? (removeMatching { $0.kind == .text && $0.text == text }?.isPinned ?? false) : false
+        textSet.insert(text)
+        insertFront(HistoryItem(id: UUID(), kind: .text, text: text, createdAt: Date(), isPinned: pinned))
     }
 
     func add(_ capture: ImageCapture) {
         guard capture.pngData.count <= maximumImageBytes else { return }
-
-        // 同一张图重新复制时只把旧记录移到最前，保留置顶状态，不再复制一份文件。
-        if let index = items.firstIndex(where: { $0.imageDigest == capture.digest }) {
-            var existing = items.remove(at: index)
-            existing.createdAt = Date()
-            items.insert(existing, at: 0)
-            sortItems()
-            save()
-            onChange?()
-            return
+        if var existing = removeMatching({ $0.imageDigest == capture.digest }) {
+            existing.createdAt = Date(); insertFront(existing, shouldTrim: false); return
         }
-
         let id = UUID()
         guard images.store(id: id, capture: capture) else { return }
-        items.insert(
-            HistoryItem(
-                id: id,
-                kind: .image,
-                text: "图片 \(capture.pixelWidth) × \(capture.pixelHeight)",
-                createdAt: Date(),
-                imageDigest: capture.digest,
-                pixelWidth: capture.pixelWidth,
-                pixelHeight: capture.pixelHeight,
-                byteCount: capture.pngData.count,
-                isPinned: false
-            ),
-            at: 0
-        )
-        sortItems()
-        trim()
-        save()
-        onChange?()
+        insertFront(HistoryItem(
+            id: id, kind: .image, text: "图片 \(capture.pixelWidth) × \(capture.pixelHeight)", createdAt: Date(),
+            imageDigest: capture.digest, pixelWidth: capture.pixelWidth, pixelHeight: capture.pixelHeight, byteCount: capture.pngData.count
+        ))
     }
 
     func addFile(url: URL) {
         let path = url.path
         guard FileManager.default.fileExists(atPath: path) else { return }
-
-        var wasPinned = false
-        if let index = items.firstIndex(where: { $0.kind == .file && $0.filePath == path }) {
-            wasPinned = items.remove(at: index).isPinned
-        }
-
-        let attributes = try? FileManager.default.attributesOfItem(atPath: path)
-        let byteCount = (attributes?[.size] as? NSNumber)?.intValue
-
-        let displayName = url.lastPathComponent.isEmpty ? path : url.lastPathComponent
-        let newItem = HistoryItem(
-            id: UUID(),
-            kind: .file,
-            text: displayName,
-            createdAt: Date(),
-            byteCount: byteCount,
-            isPinned: wasPinned,
-            filePath: path
-        )
-        items.insert(newItem, at: 0)
-        sortItems()
-        trim()
-        save()
-        onChange?()
-    }
-
-    struct DeletedRecord {
-        let item: HistoryItem
-        let imageCapture: ImageCapture?
+        let pinned = removeMatching { $0.kind == .file && $0.filePath == path }?.isPinned ?? false
+        let bytes = ((try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.intValue
+        insertFront(HistoryItem(id: UUID(), kind: .file, text: url.lastPathComponent.isEmpty ? path : url.lastPathComponent,
+                                createdAt: Date(), byteCount: bytes, isPinned: pinned, filePath: path))
     }
 
     @discardableResult
     func delete(id: UUID) -> DeletedRecord? {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return nil }
-        let removed = items.remove(at: index)
-        var capturedImage: ImageCapture?
-        if removed.isImage,
-           let pngData = images.pngData(for: removed.id),
-           let thumbData = images.thumbnailData(for: removed.id) {
-            capturedImage = ImageCapture(
-                pngData: pngData,
-                thumbnailData: thumbData,
-                pixelWidth: removed.pixelWidth ?? 0,
-                pixelHeight: removed.pixelHeight ?? 0,
-                digest: removed.imageDigest ?? ""
-            )
-            images.remove(id: removed.id)
-        } else if removed.isImage {
+        guard let removed = removeMatching({ $0.id == id }) else { return nil }
+        var capture: ImageCapture?
+        if removed.isImage {
+            if let png = images.pngData(for: removed.id), let thumb = images.thumbnailData(for: removed.id) {
+                capture = ImageCapture(pngData: png, thumbnailData: thumb, pixelWidth: removed.pixelWidth ?? 0,
+                                       pixelHeight: removed.pixelHeight ?? 0, digest: removed.imageDigest ?? "")
+            }
             images.remove(id: removed.id)
         }
-        save()
-        onChange?()
-        return DeletedRecord(item: removed, imageCapture: capturedImage)
+        save(); onChange?()
+        return DeletedRecord(item: removed, imageCapture: capture)
     }
 
     func restore(_ record: DeletedRecord) {
-        if record.item.isImage, let capture = record.imageCapture {
-            guard images.store(id: record.item.id, capture: capture) else { return }
-        }
-        items.removeAll { $0.id == record.item.id }
-        items.insert(record.item, at: 0)
-        sortItems()
-        trim()
-        save()
-        onChange?()
+        if record.item.isImage, let capture = record.imageCapture, !images.store(id: record.item.id, capture: capture) { return }
+        _ = removeMatching { $0.id == record.item.id }
+        items.insert(record.item, at: 0); if record.item.kind == .text { textSet.insert(record.item.text) }
+        sortItems(); trim(); save(); onChange?()
     }
 
     func togglePin(id: UUID) {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
-        items[index].isPinned.toggle()
-        sortItems()
-        save()
-        onChange?()
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        items[idx].isPinned.toggle(); sortItems(); save(); onChange?()
     }
 
     func clear() {
         items.forEach { if $0.isImage { images.remove(id: $0.id) } }
-        items.removeAll()
-        save(immediate: true)
-        onChange?()
+        items.removeAll(); textSet.removeAll(); pinnedCount = 0; save(immediate: true); onChange?()
+    }
+
+    private func removeMatching(_ predicate: (HistoryItem) -> Bool) -> HistoryItem? {
+        guard let idx = items.firstIndex(where: predicate) else { return nil }
+        let removed = items.remove(at: idx)
+        if removed.isPinned { pinnedCount = max(0, pinnedCount - 1) }
+        if removed.kind == .text { textSet.remove(removed.text) }
+        return removed
+    }
+
+    private func insertFront(_ item: HistoryItem, shouldTrim: Bool = true) {
+        if item.isPinned { items.insert(item, at: 0); pinnedCount += 1 }
+        else { items.insert(item, at: min(pinnedCount, items.count)) }
+        if shouldTrim { trim() }
+        save(); onChange?()
     }
 
     private func sortItems() {
-        items.sort { item1, item2 in
-            if item1.isPinned != item2.isPinned {
-                return item1.isPinned && !item2.isPinned
-            }
-            return item1.createdAt > item2.createdAt
-        }
+        items.sort { $0.isPinned != $1.isPinned ? $0.isPinned : $0.createdAt > $1.createdAt }
+        pinnedCount = items.prefix(while: \.isPinned).count
     }
 
     private func trim() {
         guard items.count > maximumCount else { return }
-
-        // 置顶记录绝不被容量截断，只裁剪最旧的非置顶记录
-        let excessCount = items.count - maximumCount
-        let unpinnedCount = items.filter { !$0.isPinned }.count
-        let dropCount = min(excessCount, unpinnedCount)
+        let dropCount = min(items.count - maximumCount, items.count - pinnedCount)
         guard dropCount > 0 else { return }
-
-        for item in items.suffix(dropCount) where item.isImage {
-            images.remove(id: item.id)
+        for item in items.suffix(dropCount) {
+            if item.isImage { images.remove(id: item.id) }
+            else if item.kind == .text { textSet.remove(item.text) }
         }
         items.removeLast(dropCount)
     }
 
     private func load() {
-        guard
-            let encryptionKey,
-            let encrypted = try? Data(contentsOf: fileURL),
-            let sealedBox = try? AES.GCM.SealedBox(combined: encrypted),
-            let plaintext = try? AES.GCM.open(
-                sealedBox,
-                using: encryptionKey
-            ),
-            let decoded = try? JSONDecoder().decode(
-                [HistoryItem].self,
-                from: plaintext
-            )
-        else { return }
-        items = Array(decoded.prefix(maximumCount))
-        sortItems()
+        guard let encryptionKey, let encrypted = try? Data(contentsOf: fileURL),
+              let box = try? AES.GCM.SealedBox(combined: encrypted),
+              let plaintext = try? AES.GCM.open(box, using: encryptionKey),
+              let decoded = try? Self.decoder.decode([HistoryItem].self, from: plaintext) else { return }
+        items = Array(decoded.prefix(maximumCount)); sortItems()
+        textSet = Set(items.lazy.filter { $0.kind == .text }.map(\.text))
         images.removeOrphans(keeping: Set(items.map(\.id)))
     }
 
     func save(immediate: Bool = false) {
-        hasPendingSave = true
-        if immediate || debounceInterval <= 0 {
-            saveTimer?.invalidate()
-            saveTimer = nil
-            performDiskSaveSync()
-        } else {
-            saveTimer?.invalidate()
+        hasPendingSave = true; saveTimer?.invalidate(); saveTimer = nil
+        if immediate || debounceInterval <= 0 { hasPendingSave = false; writeSnapshot(items) }
+        else {
             saveTimer = Timer.scheduledTimer(withTimeInterval: debounceInterval, repeats: false) { [weak self] _ in
-                self?.performDiskSaveAsync()
+                guard let self else { return }
+                self.hasPendingSave = false
+                let snapshot = self.items
+                DispatchQueue.global(qos: .utility).async { [weak self] in self?.writeSnapshot(snapshot) }
             }
         }
     }
 
     func flushSync() {
-        saveTimer?.invalidate()
-        saveTimer = nil
-        if hasPendingSave {
-            performDiskSaveSync()
-        }
+        saveTimer?.invalidate(); saveTimer = nil
+        if hasPendingSave { hasPendingSave = false; writeSnapshot(items) }
     }
 
-    private func writeSnapshotToFile(_ snapshot: [HistoryItem]) {
-        guard
-            let encryptionKey,
-            let plaintext = try? JSONEncoder().encode(snapshot),
-            let sealedBox = try? AES.GCM.seal(plaintext, using: encryptionKey),
-            let encrypted = sealedBox.combined
-        else { return }
-
+    private func writeSnapshot(_ snapshot: [HistoryItem]) {
+        guard let encryptionKey, let plaintext = try? Self.encoder.encode(snapshot),
+              let encrypted = try? AES.GCM.seal(plaintext, using: encryptionKey).combined else { return }
         do {
             try encrypted.write(to: fileURL, options: .atomic)
-            try FileManager.default.setAttributes(
-                [.posixPermissions: 0o600],
-                ofItemAtPath: fileURL.path
-            )
-        } catch {
-            NSLog("ClipTiny 无法保存加密历史：%@", error.localizedDescription)
-        }
-    }
-
-    private func performDiskSaveSync() {
-        hasPendingSave = false
-        writeSnapshotToFile(items)
-    }
-
-    private func performDiskSaveAsync() {
-        hasPendingSave = false
-        let snapshot = items
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            self?.writeSnapshotToFile(snapshot)
-        }
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        } catch { NSLog("ClipTiny 无法保存加密历史：%@", error.localizedDescription) }
     }
 }

@@ -7,35 +7,16 @@ final class GlobalHotKey {
 
     init(action: @escaping () -> Void) {
         self.action = action
-
-        var eventType = EventTypeSpec(
-            eventClass: OSType(kEventClassKeyboard),
-            eventKind: UInt32(kEventHotKeyPressed)
-        )
-        InstallEventHandler(
-            GetApplicationEventTarget(),
-            { _, _, userData in
-                guard let userData else { return noErr }
-                let owner = Unmanaged<GlobalHotKey>
-                    .fromOpaque(userData)
-                    .takeUnretainedValue()
-                owner.action()
-                return noErr
-            },
-            1,
-            &eventType,
-            Unmanaged.passUnretained(self).toOpaque(),
-            &handlerRef
-        )
-
-        let hotKeyID = EventHotKeyID(signature: 0x434C4950, id: 1) // "CLIP"
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, data in
+            guard let data else { return noErr }
+            Unmanaged<GlobalHotKey>.fromOpaque(data).takeUnretainedValue().action()
+            return noErr
+        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handlerRef)
         RegisterEventHotKey(
-            UInt32(kVK_ANSI_V),
-            UInt32(cmdKey | shiftKey),
-            hotKeyID,
-            GetApplicationEventTarget(),
-            0,
-            &hotKeyRef
+            UInt32(kVK_ANSI_V), UInt32(cmdKey | shiftKey),
+            EventHotKeyID(signature: 0x434C4950, id: 1),
+            GetApplicationEventTarget(), 0, &hotKeyRef
         )
     }
 

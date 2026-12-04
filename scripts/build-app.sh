@@ -15,11 +15,13 @@ mkdir -p "$CONTENTS_DIR/MacOS" "$CONTENTS_DIR/Resources"
 
 for ARCH in x86_64 arm64; do
   CLANG_MODULE_CACHE_PATH="$ROOT_DIR/work/clang-cache-$ARCH" \
-    swiftc -O -whole-module-optimization \
+    swiftc -Osize -whole-module-optimization \
+    -Xlinker -dead_strip -Xlinker -S \
     -sdk "$SDK_DIR" \
     -target "$ARCH-apple-macosx26.0" \
     Sources/ClipTiny/*.swift \
     -o "$BUILD_DIR/ClipTiny-$ARCH"
+  strip -u -r "$BUILD_DIR/ClipTiny-$ARCH" 2>/dev/null || strip -x "$BUILD_DIR/ClipTiny-$ARCH"
 done
 lipo -create \
   "$BUILD_DIR/ClipTiny-x86_64" \
@@ -34,4 +36,10 @@ chmod +x "$CONTENTS_DIR/MacOS/ClipTiny"
 codesign --force --deep --sign - "$APP_DIR"
 # Finder 会缓存旧图标，改动图标后靠 touch 让它重新读取。
 touch "$APP_DIR"
+
+ZIP_FILE="$OUTPUT_DIR/ClipTiny-universal.zip"
+rm -f "$ZIP_FILE"
+(cd "$OUTPUT_DIR" && zip -9 -ryq "$ZIP_FILE" "ClipTiny.app")
+
 echo "$APP_DIR"
+echo "$ZIP_FILE"

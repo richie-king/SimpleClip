@@ -3,44 +3,31 @@ import Foundation
 import Security
 
 enum KeychainKeyStore {
-    private static let service = "com.local.ClipTiny.encryption"
-    private static let account = "history-key-v1"
+    private static let baseQuery: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: "com.local.ClipTiny.encryption",
+        kSecAttrAccount as String: "history-key-v1"
+    ]
 
     static func loadOrCreateKey() throws -> SymmetricKey {
-        let lookup: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-
+        var lookup = baseQuery
+        lookup[kSecReturnData as String] = true
+        lookup[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        let lookupStatus = SecItemCopyMatching(
-            lookup as CFDictionary,
-            &result
-        )
-        if lookupStatus == errSecSuccess,
-           let data = result as? Data,
-           data.count == 32 {
+        let status = SecItemCopyMatching(lookup as CFDictionary, &result)
+        if status == errSecSuccess, let data = result as? Data, data.count == 32 {
             return SymmetricKey(data: data)
         }
-        guard lookupStatus == errSecItemNotFound else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(lookupStatus))
+        guard status == errSecItemNotFound else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
         }
-
         let key = SymmetricKey(size: .bits256)
-        let keyData = key.withUnsafeBytes { Data($0) }
-        let insert: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecAttrLabel as String: "ClipTiny 历史加密密钥",
-            kSecValueData as String: keyData
-        ]
-        let insertStatus = SecItemAdd(insert as CFDictionary, nil)
-        guard insertStatus == errSecSuccess else {
-            throw NSError(domain: NSOSStatusErrorDomain, code: Int(insertStatus))
+        var insert = baseQuery
+        insert[kSecAttrLabel as String] = "ClipTiny 历史加密密钥"
+        insert[kSecValueData as String] = key.withUnsafeBytes { Data($0) }
+        let addStatus = SecItemAdd(insert as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(addStatus))
         }
         return key
     }

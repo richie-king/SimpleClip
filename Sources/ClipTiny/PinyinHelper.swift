@@ -1,81 +1,114 @@
 import Foundation
 
 final class PinyinData {
-    let initials: String
-    let full: String
-
+    let initials: String, full: String
+    let initialsUTF8: [UInt8], fullUTF8: [UInt8]
     init(initials: String, full: String) {
-        self.initials = initials
-        self.full = full
+        self.initials = initials; self.full = full
+        self.initialsUTF8 = Array(initials.utf8); self.fullUTF8 = Array(full.utf8)
     }
 }
 
 enum PinyinHelper {
-    private static let cache: NSCache<NSString, PinyinData> = {
-        let c = NSCache<NSString, PinyinData>()
-        c.countLimit = 1000
-        return c
-    }()
+    private static var cache: [String: PinyinData] = [:], charCache: [UInt32: String] = [:]
+    private static var lastQueryStr = "", lastPrepared = PreparedQuery("")
 
-    /// 快速判断文本是否包含中文字符（Unicode 0x4E00 ~ 0x9FFF）
     static func hasChineseCharacters(_ text: String) -> Bool {
-        text.unicodeScalars.contains { ("\u{4E00}"..."\u{9FFF}").contains($0) }
+        var hasCJKLead = false
+        for b in text.utf8 where b >= 0xE4 && b <= 0xE9 { hasCJKLead = true; break }
+        return hasCJKLead && text.unicodeScalars.contains { $0.value >= 0x4E00 && $0.value <= 0x9FFF }
     }
 
-    /// 获取文本拼音数据，带内存缓存与前缀截断加速
+    private static func hanPinyin(_ scalar: Unicode.Scalar) -> String {
+        if let cached = charCache[scalar.value] { return cached }
+        let s = NSMutableString(string: String(scalar))
+        CFStringTransform(s, nil, kCFStringTransformToLatin, false)
+        CFStringTransform(s, nil, kCFStringTransformStripDiacritics, false)
+        let py = (s as String).lowercased().filter { $0.isASCII && $0.isLetter }
+        if charCache.count >= 4096 { charCache.removeAll(keepingCapacity: true) }
+        charCache[scalar.value] = py
+        return py
+    }
+
     static func pinyinData(for text: String) -> PinyinData? {
         guard !text.isEmpty else { return nil }
-
-        // 仅对前 200 个字符进行拼音提取（大幅降低长文本/代码段的转换开销）
-        let truncated = String(text.prefix(200))
+        let truncated = text.utf8.count > 400 ? String(text.prefix(200)) : text
+        if let cached = cache[truncated] { return cached }
         guard hasChineseCharacters(truncated) else { return nil }
-
-        let cacheKey = truncated as NSString
-        if let cached = cache.object(forKey: cacheKey) {
-            return cached
+        var initials = "", full = "", inASCII = false
+        initials.reserveCapacity(64); full.reserveCapacity(256)
+        for sc in truncated.unicodeScalars {
+            let v = sc.value
+            if v >= 0x4E00 && v <= 0x9FFF {
+                inASCII = false
+                let py = hanPinyin(sc)
+                if let f = py.first { initials.append(f); full.append(py) }
+            } else if (v >= 48 && v <= 57) || (v >= 65 && v <= 90) || (v >= 97 && v <= 122) {
+                let c = Character(Unicode.Scalar(v >= 65 && v <= 90 ? v + 32 : v)!)
+                if !inASCII { initials.append(c); inASCII = true }
+                full.append(c)
+            } else { inASCII = false }
         }
-
-        guard let latin = truncated
-            .applyingTransform(.toLatin, reverse: false)?
-            .applyingTransform(.stripDiacritics, reverse: false)?
-            .lowercased() else { return nil }
-
-        let initials = String(latin.split { $0.isWhitespace || $0.isPunctuation }.compactMap(\.first))
-        let full = latin.filter { $0.isLetter || $0.isNumber }
-
         let data = PinyinData(initials: initials, full: full)
-        cache.setObject(data, forKey: cacheKey)
+        if cache.count >= 1000 { cache.removeAll(keepingCapacity: true) }
+        cache[truncated] = data
         return data
     }
 
-    /// 支持多词空格拆分的 AND 匹配，带两阶段短路与极致优化
-    static func queryMatches(_ query: String, text: String) -> Bool {
-        let tokens = query.split(whereSeparator: \.isWhitespace).map(String.init)
-        guard !tokens.isEmpty else { return true }
-
-        // 第一阶段：快速检查是否所有 token 都能在原文中直接命中（95%+ 场景直接返回，耗时 <0.001ms）
-        let unhitTokens = tokens.filter { !text.localizedCaseInsensitiveContains($0) }
-        if unhitTokens.isEmpty { return true }
-
-        // 第二阶段：如果有未命中的词项，但未命中的词项包含非 ASCII（例如中文），或者原文无中文，直接判定不匹配
-        guard hasChineseCharacters(text) else {
-            return false
+    private static func bytesContain(_ h: UnsafeBufferPointer<UInt8>, _ n: [UInt8], foldASCII: Bool) -> Bool {
+        let nLen = n.count, limit = h.count - nLen
+        guard nLen > 0, limit >= 0 else { return nLen == 0 }
+        let first = n[0]
+        var i = 0
+        while i <= limit {
+            var b = h[i]; if foldASCII && b >= 65 && b <= 90 { b &+= 32 }
+            if b == first {
+                var j = 1
+                while j < nLen {
+                    var hb = h[i + j]; if foldASCII && hb >= 65 && hb <= 90 { hb &+= 32 }
+                    if hb != n[j] { break }
+                    j += 1
+                }
+                if j == nLen { return true }
+            }
+            i += 1
         }
+        return false
+    }
 
-        for token in unhitTokens {
-            if !token.allSatisfy({ $0.isASCII }) {
-                return false
+    struct PreparedQuery {
+        struct Token { let lowerUTF8: [UInt8], isASCII: Bool }
+        let tokens: [Token]
+        init(_ query: String) {
+            tokens = query.split(whereSeparator: \.isWhitespace).map { sub in
+                let bytes = Array(String(sub).lowercased().utf8)
+                return Token(lowerUTF8: bytes, isASCII: bytes.allSatisfy { $0 < 0x80 })
             }
         }
+    }
 
-        // 第三阶段：未命中项均为 ASCII 字母，尝试通过拼音（带缓存）命中
-        guard let pinyin = pinyinData(for: text) else {
-            return false
+    static func queryMatches(_ query: String, text: String) -> Bool {
+        if query != lastQueryStr { lastQueryStr = query; lastPrepared = PreparedQuery(query) }
+        return queryMatches(lastPrepared, text: text)
+    }
+
+    static func queryMatches(_ prepared: PreparedQuery, text: String) -> Bool {
+        guard !prepared.tokens.isEmpty else { return true }
+        var unhit: [PreparedQuery.Token] = []
+        let check: (UnsafeBufferPointer<UInt8>) -> Bool = { buf in
+            for token in prepared.tokens where !bytesContain(buf, token.lowerUTF8, foldASCII: true) {
+                if !token.isASCII { return false }
+                unhit.append(token)
+            }
+            return true
         }
-
-        return unhitTokens.allSatisfy { token in
-            let tokenLower = token.lowercased()
-            return pinyin.initials.contains(tokenLower) || pinyin.full.contains(tokenLower)
+        let ok = text.utf8.withContiguousStorageIfAvailable(check) ?? Array(text.utf8).withUnsafeBufferPointer(check)
+        guard ok else { return false }
+        if unhit.isEmpty { return true }
+        guard let py = pinyinData(for: text) else { return false }
+        return unhit.allSatisfy { tok in
+            py.initialsUTF8.withUnsafeBufferPointer { bytesContain($0, tok.lowerUTF8, foldASCII: false) }
+                || py.fullUTF8.withUnsafeBufferPointer { bytesContain($0, tok.lowerUTF8, foldASCII: false) }
         }
     }
 }

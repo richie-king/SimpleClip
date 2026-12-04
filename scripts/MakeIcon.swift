@@ -72,18 +72,14 @@ private func render(size: Int) -> Data {
     return representation.representation(using: .png, properties: [:])!
 }
 
-// iconutil 需要的十个文件名
+// 仅保留菜单栏应用在 Finder / 登录项 / Spotlight 所需的清晰矢量尺寸（最高 256×256 Retina），大幅缩减 .icns 体积。
 private let variants: [(name: String, size: Int)] = [
     ("icon_16x16", 16),
     ("icon_16x16@2x", 32),
     ("icon_32x32", 32),
     ("icon_32x32@2x", 64),
     ("icon_128x128", 128),
-    ("icon_128x128@2x", 256),
-    ("icon_256x256", 256),
-    ("icon_256x256@2x", 512),
-    ("icon_512x512", 512),
-    ("icon_512x512@2x", 1024)
+    ("icon_128x128@2x", 256)
 ]
 
 guard CommandLine.arguments.count == 2 else {
