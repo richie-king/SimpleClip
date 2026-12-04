@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import UniformTypeIdentifiers
 
 enum WindowPositionMode: String, CaseIterable {
     case centerAndRemember = "remember"
@@ -9,6 +10,13 @@ enum WindowPositionMode: String, CaseIterable {
 
 final class ShortcutPanel: NSPanel {
     weak var controller: HistoryWindowController?
+
+    override func flagsChanged(with event: NSEvent) {
+        super.flagsChanged(with: event)
+        let optionOnly = event.modifierFlags
+            .intersection([.command, .option, .control]) == .option
+        controller?.updateOptionModifierState(isPressed: optionOnly)
+    }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let shortcutModifiers = event.modifierFlags.intersection([
@@ -29,7 +37,7 @@ final class ShortcutPanel: NSPanel {
                 }
                 controller?.copySelectedItem()
                 return true
-            case "1", "2", "3":
+            case "1", "2", "3", "4":
                 if let num = Int(key) {
                     controller?.selectKindFilter(num - 1)
                     return true
@@ -43,6 +51,15 @@ final class ShortcutPanel: NSPanel {
             case "p":
                 controller?.togglePinSelectedItem()
                 return true
+            case "s":
+                if controller?.saveSelectedImage() == true {
+                    return true
+                }
+            case "z":
+                if controller?.canUndoDeletion == true {
+                    controller?.undoLastDeletion()
+                    return true
+                }
             default:
                 break
             }
@@ -73,8 +90,18 @@ final class KeyboardTableView: NSTableView {
     var activateSelection: (() -> Void)?
     var pastePlainText: (() -> Void)?
     var deleteSelection: (() -> Void)?
+    var buildContextMenu: ((Int) -> NSMenu?)?
 
     private var mouseTrackingArea: NSTrackingArea?
+    private var lastMouseWindowLocation: NSPoint?
+
+    func noteKeyboardNavigation() {
+        lastMouseWindowLocation = window?.mouseLocationOutsideOfEventStream
+    }
+
+    func resetPointerTracking() {
+        lastMouseWindowLocation = nil
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -93,11 +120,28 @@ final class KeyboardTableView: NSTableView {
 
     override func mouseMoved(with event: NSEvent) {
         guard window?.isVisible == true else { return }
-        let point = convert(event.locationInWindow, from: nil)
+        let loc = event.locationInWindow
+        if let prev = lastMouseWindowLocation {
+            let dist = hypot(loc.x - prev.x, loc.y - prev.y)
+            guard dist >= 1.5 else { return }
+        }
+        lastMouseWindowLocation = loc
+
+        let point = convert(loc, from: nil)
         let row = row(at: point)
         if row >= 0 && row < numberOfRows && row != selectedRow {
             selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let point = convert(event.locationInWindow, from: nil)
+        let row = self.row(at: point)
+        guard row >= 0 && row < numberOfRows else { return nil }
+        if row != selectedRow {
+            selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        }
+        return buildContextMenu?(row)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -109,14 +153,34 @@ final class KeyboardTableView: NSTableView {
             }
         } else if event.keyCode == 53 { // Esc
             (window as? ShortcutPanel)?.controller?.hide()
-        } else if event.keyCode == 48 { // Tab
+        } else if event.keyCode == 48 { // Tab / Shift+Tab
             (window as? ShortcutPanel)?.controller?.focusSearch()
         } else if event.keyCode == 117 { // Forward Delete
             deleteSelection?()
         } else {
+            noteKeyboardNavigation()
             super.keyDown(with: event)
         }
     }
+}
+
+private enum KeycapStyle {
+    static let fill = NSColor.dynamic(
+        light: NSColor.white.withAlphaComponent(0.76),
+        dark: NSColor.white.withAlphaComponent(0.09)
+    )
+    static let hoverFill = NSColor.dynamic(
+        light: NSColor.white.withAlphaComponent(0.95),
+        dark: NSColor.white.withAlphaComponent(0.16)
+    )
+    static let pressedFill = NSColor.dynamic(
+        light: NSColor.black.withAlphaComponent(0.06),
+        dark: NSColor.white.withAlphaComponent(0.22)
+    )
+    static let stroke = NSColor.dynamic(
+        light: NSColor.black.withAlphaComponent(0.12),
+        dark: NSColor.white.withAlphaComponent(0.16)
+    )
 }
 
 final class KeycapBadgeView: NSView {
@@ -144,17 +208,17 @@ final class KeycapBadgeView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let bgPath = NSBezierPath(
             roundedRect: bounds.insetBy(dx: 0.25, dy: 0.25),
-            xRadius: 4.5,
-            yRadius: 4.5
+            xRadius: 5,
+            yRadius: 5
         )
-        NSColor.controlBackgroundColor.withAlphaComponent(0.70).setFill()
+        KeycapStyle.fill.setFill()
         bgPath.fill()
 
-        NSColor.separatorColor.withAlphaComponent(0.45).setStroke()
+        KeycapStyle.stroke.setStroke()
         bgPath.lineWidth = 0.5
         bgPath.stroke()
 
-        let color = tintColor ?? NSColor.labelColor.withAlphaComponent(0.85)
+        let color = tintColor ?? NSColor.labelColor.dynamicAlpha(0.82)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: color
@@ -163,6 +227,315 @@ final class KeycapBadgeView: NSView {
         let x = round((bounds.width - textSize.width) / 2.0)
         let y = round((bounds.height - textSize.height) / 2.0)
         (key as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: attrs)
+    }
+}
+
+final class KeycapCloseButton: NSButton {
+    private var trackingArea: NSTrackingArea?
+    private var isHovered = false {
+        didSet {
+            if oldValue != isHovered { needsDisplay = true }
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        title = "esc"
+        image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭")
+        isBordered = false
+        bezelStyle = .inline
+        focusRingType = .none
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let bgPath = NSBezierPath(
+            roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+            xRadius: 6,
+            yRadius: 6
+        )
+        let bg = isHighlighted
+            ? KeycapStyle.pressedFill
+            : (isHovered ? KeycapStyle.hoverFill : KeycapStyle.fill)
+        bg.setFill()
+        bgPath.fill()
+
+        KeycapStyle.stroke.setStroke()
+        bgPath.lineWidth = 0.5
+        bgPath.stroke()
+
+        let fg = isHovered ? NSColor.labelColor : NSColor.secondaryLabelColor
+        let font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: fg
+        ]
+        let text = title as NSString
+        let textSize = text.size(withAttributes: attrs)
+
+        let iconSide: CGFloat = 8.5
+        let spacing: CGFloat = 4
+        let totalW = iconSide + spacing + textSize.width
+        let startX = round((bounds.width - totalW) * 0.5)
+
+        if let sym = image?.withSymbolConfiguration(.init(pointSize: 8.5, weight: .bold)) {
+            let iconRect = NSRect(
+                x: startX,
+                y: round((bounds.height - iconSide) * 0.5),
+                width: iconSide,
+                height: iconSide
+            )
+            var tinted = sym
+            if let copy = sym.copy() as? NSImage {
+                copy.lockFocus()
+                fg.set()
+                NSRect(origin: .zero, size: copy.size).fill(using: .sourceAtop)
+                copy.unlockFocus()
+                copy.isTemplate = false
+                tinted = copy
+            }
+            tinted.draw(in: iconRect)
+        }
+
+        let textPoint = NSPoint(
+            x: startX + iconSide + spacing,
+            y: round((bounds.height - textSize.height) * 0.5)
+        )
+        text.draw(at: textPoint, withAttributes: attrs)
+    }
+}
+
+final class PrimaryActionButton: NSButton {
+    var usesAlternateAccent = false {
+        didSet {
+            if oldValue != usesAlternateAccent { needsDisplay = true }
+        }
+    }
+
+    private var trackingArea: NSTrackingArea?
+    private var isHovered = false {
+        didSet {
+            if oldValue != isHovered { needsDisplay = true }
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        isBordered = false
+        focusRingType = .none
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        let textW = (title as NSString).size(withAttributes: [.font: font]).width
+        return NSSize(width: max(78, ceil(textW) + 34), height: 24)
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { isHovered = true }
+    override func mouseExited(with event: NSEvent) { isHovered = false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let path = NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7)
+        let baseAccent: NSColor = usesAlternateAccent ? .systemOrange : .controlAccentColor
+
+        if !isEnabled {
+            NSColor.labelColor.dynamicAlpha(0.08).setFill()
+            path.fill()
+        } else {
+            let alpha: CGFloat = isHighlighted ? 0.80 : (isHovered ? 1.0 : 0.92)
+            baseAccent.dynamicAlpha(alpha).setFill()
+            path.fill()
+
+            let highlight = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.25, dy: 0.25), xRadius: 7, yRadius: 7)
+            NSColor.white.withAlphaComponent(0.18).setStroke()
+            highlight.lineWidth = 0.5
+            highlight.stroke()
+        }
+
+        let fg: NSColor = isEnabled ? .white : .tertiaryLabelColor
+        let font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: fg
+        ]
+        let text = title as NSString
+        let textSize = text.size(withAttributes: attrs)
+        let iconSize: CGFloat = 10
+        let gap: CGFloat = 5
+        let totalW = textSize.width + gap + iconSize
+        let startX = round((bounds.width - totalW) * 0.5)
+
+        text.draw(
+            at: NSPoint(x: startX, y: round((bounds.height - textSize.height) * 0.5)),
+            withAttributes: attrs
+        )
+
+        if let sym = image?.withSymbolConfiguration(.init(pointSize: 9.5, weight: .bold)) {
+            let iconRect = NSRect(
+                x: startX + textSize.width + gap,
+                y: round((bounds.height - iconSize) * 0.5),
+                width: iconSize,
+                height: iconSize
+            )
+            if let copy = sym.copy() as? NSImage {
+                copy.lockFocus()
+                fg.set()
+                NSRect(origin: .zero, size: copy.size).fill(using: .sourceAtop)
+                copy.unlockFocus()
+                copy.isTemplate = false
+                copy.draw(in: iconRect)
+            }
+        }
+    }
+}
+
+final class FloatingToastView: NSView {
+    private let glass = NSGlassEffectView()
+    private let iconView = NSImageView()
+    private let messageLabel = NSTextField(labelWithString: "")
+    private let actionButton = NSButton(title: "", target: nil, action: nil)
+    private var actionHandler: (() -> Void)?
+    private var dismissTimer: Timer?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        alphaValue = 0
+        isHidden = true
+
+        glass.style = .regular
+        glass.cornerRadius = 15
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(glass)
+
+        let surface = NSView()
+        glass.contentView = surface
+
+        iconView.symbolConfiguration = .init(pointSize: 11.5, weight: .semibold)
+        messageLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
+        messageLabel.textColor = .labelColor
+
+        actionButton.bezelStyle = .accessoryBarAction
+        actionButton.controlSize = .small
+        actionButton.font = .systemFont(ofSize: 11, weight: .semibold)
+        actionButton.contentTintColor = .controlAccentColor
+        actionButton.target = self
+        actionButton.action = #selector(actionTapped)
+        actionButton.isHidden = true
+
+        let stack = NSStackView(views: [iconView, messageLabel, actionButton])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 7
+        stack.detachesHiddenViews = true
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        surface.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            glass.topAnchor.constraint(equalTo: topAnchor),
+            glass.bottomAnchor.constraint(equalTo: bottomAnchor),
+            glass.leadingAnchor.constraint(equalTo: leadingAnchor),
+            glass.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            stack.topAnchor.constraint(equalTo: surface.topAnchor, constant: 6),
+            stack.bottomAnchor.constraint(equalTo: surface.bottomAnchor, constant: -6),
+            stack.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -12)
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func show(
+        symbol: String,
+        tint: NSColor = .controlAccentColor,
+        message: String,
+        actionTitle: String? = nil,
+        duration: TimeInterval = 1.6,
+        action: (() -> Void)? = nil
+    ) {
+        dismissTimer?.invalidate()
+        iconView.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        iconView.contentTintColor = tint
+        messageLabel.stringValue = message
+        actionHandler = action
+        if let actionTitle {
+            actionButton.title = actionTitle
+            actionButton.isHidden = false
+        } else {
+            actionButton.isHidden = true
+        }
+
+        isHidden = false
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.16
+            self.animator().alphaValue = 1
+        }
+
+        dismissTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+            self?.dismiss()
+        }
+    }
+
+    func dismiss(immediate: Bool = false) {
+        dismissTimer?.invalidate()
+        dismissTimer = nil
+        actionHandler = nil
+        if immediate {
+            alphaValue = 0
+            isHidden = true
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.18
+            self.animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            guard let self, self.alphaValue == 0 else { return }
+            self.isHidden = true
+        })
+    }
+
+    @objc private func actionTapped() {
+        let handler = actionHandler
+        dismiss(immediate: true)
+        handler?()
     }
 }
 
@@ -180,11 +553,11 @@ final class HistoryWindowController: NSWindowController,
     private let store: HistoryStore
     private let searchField = NSSearchField()
     private let searchIcon = NSImageView()
-    private let closeButton = NSButton(title: "esc", target: nil, action: nil)
+    private let closeButton = KeycapCloseButton(frame: .zero)
     private let tableView = KeyboardTableView()
     private let countLabel = NSTextField(labelWithString: "")
     private let kindFilter = NSSegmentedControl(
-        labels: ["全部", "文本", "图片"],
+        labels: ["全部", "文本", "图片", "文件"],
         trackingMode: .selectOne,
         target: nil,
         action: nil
@@ -192,14 +565,22 @@ final class HistoryWindowController: NSWindowController,
     private let listEmptyState = NSStackView()
     private let listEmptyIcon = NSImageView()
     private let listEmptyTitle = NSTextField(labelWithString: "还没有复制记录")
-    private let listEmptyDetail = NSTextField(labelWithString: "复制文本或图片后，会显示在这里")
+    private let listEmptyDetail = NSTextField(labelWithString: "复制文本、图片或文件后，会显示在这里")
+    private let clearSearchButton = NSButton(title: "清除搜索条件", target: nil, action: nil)
 
     private let previewView = HistoryPreviewCardView()
-    private let pasteButton = NSButton(title: "粘贴", target: nil, action: nil)
+    private let pasteButton = PrimaryActionButton(frame: .zero)
+    private let toastView = FloatingToastView()
 
     private var filteredItems: [HistoryItem] = []
     private var previousApp: NSRunningApplication?
     private var isDeletingSelectedItem = false
+    private var isOptionModifierPressed = false
+    private var lastDeletedRecord: HistoryStore.DeletedRecord?
+
+    var canUndoDeletion: Bool {
+        lastDeletedRecord != nil && !isSearchFieldFocusedWithText
+    }
 
     private var searchEditor: NSTextView? {
         searchField.currentEditor() as? NSTextView
@@ -269,8 +650,14 @@ final class HistoryWindowController: NSWindowController,
 
         panel.controller = self
 
+        previewView.onTogglePin = { [weak self] in self?.togglePinSelectedItem() }
         previewView.onOpenLink = { [weak self] in self?.openSelectedItemLink() }
         previewView.onRevealInFinder = { [weak self] in self?.revealSelectedItemInFinder() }
+        previewView.onSaveImage = { [weak self] in _ = self?.saveSelectedImage() }
+        previewView.onCopyColorValue = { [weak self] value in
+            self?.copyArbitraryString(value)
+            self?.toastView.show(symbol: "checkmark.circle.fill", tint: .systemGreen, message: "已复制 \(value)")
+        }
         store.onChange = { [weak self] in
             guard let self, !self.isDeletingSelectedItem else { return }
             self.refresh()
@@ -295,6 +682,8 @@ final class HistoryWindowController: NSWindowController,
 
     func show() {
         previousApp = NSWorkspace.shared.frontmostApplication
+        isOptionModifierPressed = false
+        tableView.resetPointerTracking()
         positionWindow()
         refresh()
 
@@ -302,11 +691,17 @@ final class HistoryWindowController: NSWindowController,
         window?.makeKeyAndOrderFront(nil)
         if !filteredItems.isEmpty {
             tableView.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            tableView.scrollRowToVisible(0)
         }
+        tableView.noteKeyboardNavigation()
         focusSearch()
     }
 
     func hide() {
+        isOptionModifierPressed = false
+        lastDeletedRecord = nil
+        toastView.dismiss(immediate: true)
+        updatePasteButtonAppearance()
         saveWindowFrame()
         store.flushSync()
         window?.orderOut(nil)
@@ -319,6 +714,26 @@ final class HistoryWindowController: NSWindowController,
         store.flushSync()
     }
 
+    fileprivate func updateOptionModifierState(isPressed: Bool) {
+        guard isOptionModifierPressed != isPressed else { return }
+        isOptionModifierPressed = isPressed
+        updatePasteButtonAppearance()
+    }
+
+    private func updatePasteButtonAppearance() {
+        let row = tableView.selectedRow
+        let canPlainPaste = isOptionModifierPressed
+            && filteredItems.indices.contains(row)
+            && !filteredItems[row].isImage
+            && !filteredItems[row].isFile
+        pasteButton.title = canPlainPaste ? "纯文本" : "粘贴"
+        pasteButton.usesAlternateAccent = canPlainPaste
+        pasteButton.toolTip = canPlainPaste
+            ? "纯文本清理空白粘贴 (⌥回车)"
+            : "粘贴到刚才的应用（回车，按住 ⌥ 纯文本粘贴）"
+        pasteButton.needsDisplay = true
+    }
+
     private func positionWindow() {
         guard let panel = window else { return }
         let modeString = defaults.string(forKey: Self.windowPositionModeKey)
@@ -327,7 +742,6 @@ final class HistoryWindowController: NSWindowController,
 
         switch mode {
         case .centerAndRemember:
-            // 记忆模式下只在初始时恢复，后续保持当前位置
             break
         case .followMouse:
             positionNearMouse(panel: panel)
@@ -447,9 +861,8 @@ final class HistoryWindowController: NSWindowController,
             glass.trailingAnchor.constraint(equalTo: contentView.trailingAnchor)
         ])
 
-        searchField.placeholderString = "搜索剪贴板…"
-        searchField.controlSize = .large
-        searchField.font = .systemFont(ofSize: 17, weight: .regular)
+        searchField.placeholderString = "搜索文本、拼音、链接或文件…"
+        searchField.font = .systemFont(ofSize: 16.5, weight: .regular)
         searchField.isBordered = false
         searchField.drawsBackground = false
         searchField.focusRingType = .none
@@ -459,26 +872,13 @@ final class HistoryWindowController: NSWindowController,
         searchField.setAccessibilityLabel("搜索剪贴板历史")
 
         searchIcon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
-        searchIcon.symbolConfiguration = .init(pointSize: 17, weight: .medium)
+        searchIcon.symbolConfiguration = .init(pointSize: 16.5, weight: .medium)
         searchIcon.contentTintColor = .secondaryLabelColor
 
-        closeButton.bezelStyle = .inline
-        closeButton.controlSize = .small
-        closeButton.font = .monospacedSystemFont(ofSize: 10.5, weight: .semibold)
-        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "关闭")
-        closeButton.symbolConfiguration = .init(pointSize: 8, weight: .semibold)
-        closeButton.imagePosition = .imageLeading
         closeButton.target = self
         closeButton.action = #selector(closeHistory)
         closeButton.toolTip = "关闭历史窗口 (Esc)"
         closeButton.setAccessibilityLabel("关闭历史窗口")
-        closeButton.wantsLayer = true
-        closeButton.layer?.cornerRadius = 5.5
-        closeButton.layer?.masksToBounds = true
-        closeButton.layer?.borderWidth = 0.5
-        closeButton.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
-        closeButton.layer?.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.7).cgColor
-        closeButton.contentTintColor = .secondaryLabelColor
 
         kindFilter.selectedSegment = 0
         kindFilter.segmentStyle = .capsule
@@ -508,9 +908,11 @@ final class HistoryWindowController: NSWindowController,
         tableView.target = self
         tableView.action = #selector(tableViewClicked)
         tableView.doubleAction = #selector(activateSelectedItem)
+        tableView.setDraggingSourceOperationMask(.copy, forLocal: false)
         tableView.activateSelection = { [weak self] in self?.pasteSelectedItem(plainText: false) }
         tableView.pastePlainText = { [weak self] in self?.pasteSelectedItem(plainText: true) }
         tableView.deleteSelection = { [weak self] in self?.deleteSelectedItem() }
+        tableView.buildContextMenu = { [weak self] row in self?.makeContextMenu(forRow: row) }
         tableView.setAccessibilityLabel("剪贴板历史记录")
 
         let scrollView = NSScrollView()
@@ -534,17 +936,19 @@ final class HistoryWindowController: NSWindowController,
         configureEmptyState(
             listEmptyState, iconView: listEmptyIcon, symbol: "tray", title: listEmptyTitle, detail: listEmptyDetail
         )
+        clearSearchButton.bezelStyle = .accessoryBarAction
+        clearSearchButton.controlSize = .small
+        clearSearchButton.font = .systemFont(ofSize: 11.5, weight: .medium)
+        clearSearchButton.target = self
+        clearSearchButton.action = #selector(clearSearchButtonTapped)
+        clearSearchButton.isHidden = true
+        listEmptyState.addArrangedSubview(clearSearchButton)
 
-        pasteButton.bezelStyle = .rounded
-        pasteButton.controlSize = .small
-        pasteButton.font = .systemFont(ofSize: 11.5, weight: .semibold)
+        pasteButton.title = "粘贴"
         pasteButton.image = NSImage(systemSymbolName: "return", accessibilityDescription: nil)
-        pasteButton.symbolConfiguration = .init(pointSize: 10, weight: .semibold)
-        pasteButton.imagePosition = .imageTrailing
         pasteButton.target = self
         pasteButton.action = #selector(activateSelectedItem)
-        pasteButton.toolTip = "粘贴到刚才的应用（回车）"
-        pasteButton.contentTintColor = .controlAccentColor
+        pasteButton.toolTip = "粘贴到刚才的应用（回车，按住 ⌥ 纯文本粘贴）"
 
         let footer = NSStackView(views: [
             shortcutHint("↑↓", "选择"),
@@ -561,7 +965,9 @@ final class HistoryWindowController: NSWindowController,
         brand.font = .systemFont(ofSize: 11.5, weight: .semibold)
         brand.textColor = .tertiaryLabelColor
 
+        let headerGuide = NSLayoutGuide()
         let listRegion = NSLayoutGuide()
+        surface.addLayoutGuide(headerGuide)
         surface.addLayoutGuide(listRegion)
 
         let topDivider = makeDivider()
@@ -570,34 +976,39 @@ final class HistoryWindowController: NSWindowController,
 
         [searchIcon, searchField, closeButton, kindFilter, countLabel, scrollView, listEmptyState,
          previewView, pasteButton, footer, brand,
-         topDivider, columnDivider, bottomDivider].forEach {
+         topDivider, columnDivider, bottomDivider, toastView].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             surface.addSubview($0)
         }
 
         NSLayoutConstraint.activate([
-            searchField.topAnchor.constraint(equalTo: surface.topAnchor, constant: 18),
+            headerGuide.topAnchor.constraint(equalTo: surface.topAnchor),
+            headerGuide.leadingAnchor.constraint(equalTo: surface.leadingAnchor),
+            headerGuide.trailingAnchor.constraint(equalTo: surface.trailingAnchor),
+            headerGuide.heightAnchor.constraint(equalToConstant: 58),
+
             searchIcon.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 24),
-            searchIcon.centerYAnchor.constraint(equalTo: searchField.centerYAnchor),
+            searchIcon.centerYAnchor.constraint(equalTo: headerGuide.centerYAnchor),
             searchIcon.widthAnchor.constraint(equalToConstant: 18),
             searchIcon.heightAnchor.constraint(equalToConstant: 18),
-            searchField.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 12),
-            searchField.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -16),
-            searchField.heightAnchor.constraint(equalToConstant: 34),
 
-            closeButton.centerYAnchor.constraint(equalTo: searchField.centerYAnchor),
-            closeButton.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -22),
-            closeButton.widthAnchor.constraint(equalToConstant: 48),
-            closeButton.heightAnchor.constraint(equalToConstant: 22),
+            searchField.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 10),
+            searchField.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -14),
+            searchField.centerYAnchor.constraint(equalTo: headerGuide.centerYAnchor),
 
-            topDivider.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 16),
+            closeButton.centerYAnchor.constraint(equalTo: headerGuide.centerYAnchor),
+            closeButton.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -20),
+            closeButton.widthAnchor.constraint(equalToConstant: 50),
+            closeButton.heightAnchor.constraint(equalToConstant: 23),
+
+            topDivider.topAnchor.constraint(equalTo: headerGuide.bottomAnchor),
             topDivider.leadingAnchor.constraint(equalTo: surface.leadingAnchor),
             topDivider.trailingAnchor.constraint(equalTo: surface.trailingAnchor),
             topDivider.heightAnchor.constraint(equalToConstant: 1),
 
             listRegion.leadingAnchor.constraint(equalTo: surface.leadingAnchor),
             listRegion.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
-            listRegion.widthAnchor.constraint(equalTo: surface.widthAnchor, multiplier: 0.54),
+            listRegion.widthAnchor.constraint(equalTo: surface.widthAnchor, multiplier: 0.48),
             listRegion.heightAnchor.constraint(equalToConstant: 0),
 
             columnDivider.leadingAnchor.constraint(equalTo: listRegion.trailingAnchor),
@@ -605,17 +1016,17 @@ final class HistoryWindowController: NSWindowController,
             columnDivider.topAnchor.constraint(equalTo: topDivider.bottomAnchor),
             columnDivider.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor),
 
-            kindFilter.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 20),
+            kindFilter.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 18),
             kindFilter.topAnchor.constraint(equalTo: topDivider.bottomAnchor, constant: 12),
-            kindFilter.widthAnchor.constraint(equalToConstant: 180),
+            kindFilter.widthAnchor.constraint(equalToConstant: 224),
             kindFilter.heightAnchor.constraint(equalToConstant: 24),
 
             countLabel.centerYAnchor.constraint(equalTo: kindFilter.centerYAnchor),
-            countLabel.trailingAnchor.constraint(equalTo: columnDivider.leadingAnchor, constant: -18),
+            countLabel.trailingAnchor.constraint(equalTo: columnDivider.leadingAnchor, constant: -16),
 
             scrollView.topAnchor.constraint(equalTo: kindFilter.bottomAnchor, constant: 10),
-            scrollView.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 8),
-            scrollView.trailingAnchor.constraint(equalTo: columnDivider.leadingAnchor, constant: -8),
+            scrollView.leadingAnchor.constraint(equalTo: surface.leadingAnchor, constant: 6),
+            scrollView.trailingAnchor.constraint(equalTo: columnDivider.leadingAnchor, constant: -6),
             scrollView.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor, constant: -8),
 
             listEmptyState.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
@@ -637,9 +1048,12 @@ final class HistoryWindowController: NSWindowController,
             footer.leadingAnchor.constraint(equalTo: brand.trailingAnchor, constant: 16),
             footer.centerYAnchor.constraint(equalTo: brand.centerYAnchor),
 
-            pasteButton.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -20),
+            pasteButton.trailingAnchor.constraint(equalTo: surface.trailingAnchor, constant: -18),
             pasteButton.centerYAnchor.constraint(equalTo: brand.centerYAnchor),
-            pasteButton.widthAnchor.constraint(equalToConstant: 76)
+            pasteButton.heightAnchor.constraint(equalToConstant: 24),
+
+            toastView.centerXAnchor.constraint(equalTo: surface.centerXAnchor),
+            toastView.bottomAnchor.constraint(equalTo: bottomDivider.topAnchor, constant: -12)
         ])
     }
 
@@ -647,8 +1061,115 @@ final class HistoryWindowController: NSWindowController,
         let box = NSBox()
         box.boxType = .custom
         box.borderWidth = 0
-        box.fillColor = NSColor.separatorColor.withAlphaComponent(0.28)
+        box.fillColor = NSColor.dynamic(
+            light: NSColor.black.withAlphaComponent(0.075),
+            dark: NSColor.white.withAlphaComponent(0.095)
+        )
         return box
+    }
+
+    private func makeContextMenu(forRow row: Int) -> NSMenu? {
+        guard filteredItems.indices.contains(row) else { return nil }
+        let item = filteredItems[row]
+        let kind = detectContentKind(item: item)
+
+        let menu = NSMenu()
+
+        let pasteItem = NSMenuItem(
+            title: "粘贴",
+            action: #selector(contextPasteRegular),
+            keyEquivalent: "\r"
+        )
+        pasteItem.keyEquivalentModifierMask = []
+        pasteItem.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: nil)
+        pasteItem.target = self
+        menu.addItem(pasteItem)
+
+        if !item.isImage && !item.isFile {
+            let plainItem = NSMenuItem(
+                title: "纯文本粘贴",
+                action: #selector(contextPastePlainText),
+                keyEquivalent: "\r"
+            )
+            plainItem.keyEquivalentModifierMask = [.option]
+            plainItem.image = NSImage(systemSymbolName: "text.badge.checkmark", accessibilityDescription: nil)
+            plainItem.target = self
+            menu.addItem(plainItem)
+        }
+
+        let copyItem = NSMenuItem(
+            title: "仅复制",
+            action: #selector(contextCopyOnly),
+            keyEquivalent: "c"
+        )
+        copyItem.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)
+        copyItem.target = self
+        menu.addItem(copyItem)
+
+        if case .link = kind {
+            let openItem = NSMenuItem(
+                title: "在浏览器中打开",
+                action: #selector(openSelectedItemLink),
+                keyEquivalent: "o"
+            )
+            openItem.image = NSImage(systemSymbolName: "safari", accessibilityDescription: nil)
+            openItem.target = self
+            menu.addItem(openItem)
+        } else if case .file = kind {
+            let revealItem = NSMenuItem(
+                title: "在访达中显示",
+                action: #selector(revealSelectedItemInFinder),
+                keyEquivalent: "r"
+            )
+            revealItem.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+            revealItem.target = self
+            menu.addItem(revealItem)
+        } else if case .image = kind {
+            let saveItem = NSMenuItem(
+                title: "图片另存为…",
+                action: #selector(contextSaveImage),
+                keyEquivalent: "s"
+            )
+            saveItem.image = NSImage(systemSymbolName: "square.and.arrow.down", accessibilityDescription: nil)
+            saveItem.target = self
+            menu.addItem(saveItem)
+        }
+
+        menu.addItem(.separator())
+
+        let pinItem = NSMenuItem(
+            title: item.isPinned ? "取消置顶" : "置顶记录",
+            action: #selector(contextTogglePin),
+            keyEquivalent: "p"
+        )
+        pinItem.image = NSImage(systemSymbolName: item.isPinned ? "pin.slash" : "pin", accessibilityDescription: nil)
+        pinItem.target = self
+        menu.addItem(pinItem)
+
+        menu.addItem(.separator())
+
+        let deleteItem = NSMenuItem(
+            title: "删除记录",
+            action: #selector(contextDeleteItem),
+            keyEquivalent: "\u{08}"
+        )
+        deleteItem.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
+        deleteItem.target = self
+        menu.addItem(deleteItem)
+
+        return menu
+    }
+
+    @objc private func contextPasteRegular() { pasteSelectedItem(plainText: false) }
+    @objc private func contextPastePlainText() { pasteSelectedItem(plainText: true) }
+    @objc private func contextCopyOnly() { copySelectedItem() }
+    @objc private func contextTogglePin() { togglePinSelectedItem() }
+    @objc private func contextDeleteItem() { deleteSelectedItem() }
+    @objc private func contextSaveImage() { _ = saveSelectedImage() }
+
+    @objc private func clearSearchButtonTapped() {
+        clearSearchField()
+        focusSearch()
     }
 
     @objc private func closeHistory() {
@@ -689,15 +1210,19 @@ final class HistoryWindowController: NSWindowController,
         title.textColor = .secondaryLabelColor
 
         detail.font = .systemFont(ofSize: 12)
-        detail.textColor = .secondaryLabelColor
+        detail.textColor = .tertiaryLabelColor
         detail.alignment = .center
         detail.maximumNumberOfLines = 2
         detail.lineBreakMode = .byWordWrapping
 
         stack.orientation = .vertical
         stack.alignment = .centerX
-        stack.spacing = 10
+        stack.spacing = 8
         [iconView, title, detail].forEach { stack.addArrangedSubview($0) }
+    }
+
+    private var currentTrimmedQuery: String {
+        searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func refresh() {
@@ -705,15 +1230,20 @@ final class HistoryWindowController: NSWindowController,
             ? filteredItems[tableView.selectedRow].id
             : nil
 
-        let query = searchField.stringValue
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = currentTrimmedQuery
+        searchIcon.contentTintColor = query.isEmpty ? .secondaryLabelColor : .controlAccentColor
+
         filteredItems = store.items.filter { item in
-            let matchesKind = kindFilter.selectedSegment == 0
-                || (kindFilter.selectedSegment == 1 && !item.isImage)
-                || (kindFilter.selectedSegment == 2 && item.isImage)
+            let matchesKind: Bool
+            switch kindFilter.selectedSegment {
+            case 1: matchesKind = item.kind == .text
+            case 2: matchesKind = item.isImage
+            case 3: matchesKind = item.isFile
+            default: matchesKind = true
+            }
             guard matchesKind else { return false }
             guard !query.isEmpty else { return true }
-            return PinyinHelper.queryMatches(query, text: item.text)
+            return PinyinHelper.queryMatches(query, text: item.searchableText)
         }
         countLabel.stringValue = "\(filteredItems.count) 条"
         listEmptyState.isHidden = !filteredItems.isEmpty
@@ -736,12 +1266,14 @@ final class HistoryWindowController: NSWindowController,
         if !query.isEmpty {
             listEmptyIcon.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)
             listEmptyTitle.stringValue = "没有找到相关记录"
-            listEmptyDetail.stringValue = "换个关键词，或试试其他类型"
+            listEmptyDetail.stringValue = "换个关键词，或按 ⌘1 查看全部类型"
+            clearSearchButton.isHidden = false
         } else {
             listEmptyIcon.image = NSImage(systemSymbolName: "tray", accessibilityDescription: nil)
             listEmptyTitle.stringValue = kindFilter.selectedSegment == 0
                 ? "还没有复制记录" : "暂无\(kindFilter.label(forSegment: kindFilter.selectedSegment) ?? "")记录"
-            listEmptyDetail.stringValue = "复制文本或图片后，会显示在这里"
+            listEmptyDetail.stringValue = "复制文本、图片或文件后，会显示在这里"
+            clearSearchButton.isHidden = true
         }
     }
 
@@ -751,6 +1283,7 @@ final class HistoryWindowController: NSWindowController,
 
     private func stepRow(by offset: Int) {
         guard !filteredItems.isEmpty else { return }
+        tableView.noteKeyboardNavigation()
         let row = min(max(tableView.selectedRow + offset, 0), filteredItems.count - 1)
         tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
         tableView.scrollRowToVisible(row)
@@ -773,6 +1306,10 @@ final class HistoryWindowController: NSWindowController,
             stepRow(by: 6); return true
         case "pageUp:":
             stepRow(by: -6); return true
+        case "moveToBeginningOfDocument:":
+            stepRow(by: -max(1, filteredItems.count)); return true
+        case "moveToEndOfDocument:":
+            stepRow(by: max(1, filteredItems.count)); return true
         case "insertNewline:":
             if NSApp.currentEvent?.modifierFlags.contains(.option) == true {
                 pasteSelectedItem(plainText: true)
@@ -828,6 +1365,28 @@ final class HistoryWindowController: NSWindowController,
         updatePreview()
     }
 
+    func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
+        guard filteredItems.indices.contains(row) else { return nil }
+        let item = filteredItems[row]
+        switch item.kind {
+        case .text:
+            return item.text as NSString
+        case .file:
+            if let url = item.fileURL {
+                return url as NSURL
+            }
+            return item.text as NSString
+        case .image:
+            guard let png = store.images.pngData(for: item.id) else { return nil }
+            let pbItem = NSPasteboardItem()
+            pbItem.setData(png, forType: .png)
+            if let tiff = NSImage(data: png)?.tiffRepresentation {
+                pbItem.setData(tiff, forType: .tiff)
+            }
+            return pbItem
+        }
+    }
+
     func tableView(
         _ tableView: NSTableView,
         viewFor tableColumn: NSTableColumn?,
@@ -838,10 +1397,14 @@ final class HistoryWindowController: NSWindowController,
             ?? HistoryCellView()
         cell.identifier = identifier
         let item = filteredItems[row]
+        let itemID = item.id
         cell.configure(
             item: item,
-            thumbnail: item.isImage ? store.images.thumbnail(for: item.id) : nil
+            thumbnail: item.isImage ? store.images.thumbnail(for: item.id) : nil,
+            highlightQuery: currentTrimmedQuery
         )
+        cell.onQuickPin = { [weak self] in self?.togglePin(itemID: itemID) }
+        cell.onQuickDelete = { [weak self] in self?.deleteItem(itemID: itemID) }
         return cell
     }
 
@@ -850,6 +1413,11 @@ final class HistoryWindowController: NSWindowController,
         let rowView = (tableView.makeView(withIdentifier: identifier, owner: self) as? HistoryRowView)
             ?? HistoryRowView()
         rowView.identifier = identifier
+        let isLastPinned = filteredItems.indices.contains(row)
+            && filteredItems[row].isPinned
+            && filteredItems.indices.contains(row + 1)
+            && !filteredItems[row + 1].isPinned
+        rowView.showsPinnedDivider = isLastPinned
         return rowView
     }
 
@@ -861,6 +1429,7 @@ final class HistoryWindowController: NSWindowController,
 
     private func updatePreview() {
         let row = tableView.selectedRow
+        updatePasteButtonAppearance()
         guard filteredItems.indices.contains(row) else {
             previewView.showEmptyState()
             pasteButton.isEnabled = false
@@ -868,11 +1437,19 @@ final class HistoryWindowController: NSWindowController,
         }
         pasteButton.isEnabled = true
         let item = filteredItems[row]
-        previewView.display(item: item, images: store.images)
+        previewView.display(item: item, images: store.images, highlightQuery: currentTrimmedQuery)
     }
 
     @objc private func activateSelectedItem() {
-        pasteSelectedItem(plainText: false)
+        let usePlain = isOptionModifierPressed || NSApp.currentEvent?.modifierFlags.contains(.option) == true
+        pasteSelectedItem(plainText: usePlain)
+    }
+
+    private func copyArbitraryString(_ string: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(string, forType: .string)
+        onPasteboardWrite?(pasteboard.changeCount)
     }
 
     fileprivate func copySelectedItem() {
@@ -885,12 +1462,23 @@ final class HistoryWindowController: NSWindowController,
     fileprivate func deleteSelectedItem() {
         let row = tableView.selectedRow
         guard filteredItems.indices.contains(row) else { return }
+        deleteRow(at: row)
+    }
+
+    private func deleteItem(itemID: UUID) {
+        guard let row = filteredItems.firstIndex(where: { $0.id == itemID }) else { return }
+        deleteRow(at: row)
+    }
+
+    private func deleteRow(at row: Int) {
+        guard filteredItems.indices.contains(row) else { return }
         let item = filteredItems[row]
 
         isDeletingSelectedItem = true
         defer { isDeletingSelectedItem = false }
 
-        store.delete(id: item.id)
+        let deleted = store.delete(id: item.id)
+        lastDeletedRecord = deleted
 
         filteredItems.remove(at: row)
         tableView.removeRows(at: IndexSet(integer: row), withAnimation: .effectFade)
@@ -902,18 +1490,86 @@ final class HistoryWindowController: NSWindowController,
             tableView.deselectAll(nil)
         }
         countLabel.stringValue = "\(filteredItems.count) 条"
-        let query = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = currentTrimmedQuery
         updateEmptyStateContent(query: query)
         listEmptyState.isHidden = !filteredItems.isEmpty
         updatePreview()
+
+        if deleted != nil {
+            toastView.show(
+                symbol: "trash",
+                tint: .secondaryLabelColor,
+                message: "已删除记录",
+                actionTitle: "撤销 ⌘Z",
+                duration: 3.8
+            ) { [weak self] in
+                self?.undoLastDeletion()
+            }
+        }
+    }
+
+    fileprivate func undoLastDeletion() {
+        guard let record = lastDeletedRecord else { return }
+        lastDeletedRecord = nil
+        store.restore(record)
+        refresh()
+        if let idx = filteredItems.firstIndex(where: { $0.id == record.item.id }) {
+            tableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+            tableView.scrollRowToVisible(idx)
+            updatePreview()
+        }
+        toastView.show(symbol: "arrow.uturn.backward.circle.fill", tint: .systemGreen, message: "已恢复记录")
     }
 
     fileprivate func togglePinSelectedItem() {
         let row = tableView.selectedRow
         guard filteredItems.indices.contains(row) else { return }
-        let item = filteredItems[row]
-        store.togglePin(id: item.id)
+        togglePin(itemID: filteredItems[row].id)
+    }
+
+    private func togglePin(itemID: UUID) {
+        let wasPinned = store.items.first(where: { $0.id == itemID })?.isPinned ?? false
+        tableView.noteKeyboardNavigation()
+        store.togglePin(id: itemID)
         refresh()
+        if let idx = filteredItems.firstIndex(where: { $0.id == itemID }) {
+            tableView.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+            tableView.scrollRowToVisible(idx)
+            updatePreview()
+        }
+        toastView.show(
+            symbol: wasPinned ? "pin.slash" : "pin.fill",
+            tint: wasPinned ? .secondaryLabelColor : .systemOrange,
+            message: wasPinned ? "已取消置顶" : "已置顶"
+        )
+    }
+
+    @discardableResult
+    fileprivate func saveSelectedImage() -> Bool {
+        let row = tableView.selectedRow
+        guard filteredItems.indices.contains(row), filteredItems[row].isImage else { return false }
+        let item = filteredItems[row]
+        guard let pngData = store.images.pngData(for: item.id) else { return false }
+
+        let savePanel = NSSavePanel()
+        savePanel.allowedContentTypes = [.png]
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        savePanel.nameFieldStringValue = "ClipTiny-\(formatter.string(from: item.createdAt)).png"
+        savePanel.canCreateDirectories = true
+
+        guard let hostWindow = window else { return false }
+        savePanel.beginSheetModal(for: hostWindow) { [weak self] response in
+            guard response == .OK, let url = savePanel.url else { return }
+            do {
+                try pngData.write(to: url, options: .atomic)
+                self?.toastView.show(symbol: "checkmark.circle.fill", tint: .systemGreen, message: "图片已保存")
+            } catch {
+                self?.toastView.show(symbol: "exclamationmark.triangle.fill", tint: .systemOrange, message: "保存失败")
+            }
+        }
+        return true
     }
 
     @objc fileprivate func openSelectedItemLink() {
@@ -939,7 +1595,9 @@ final class HistoryWindowController: NSWindowController,
     fileprivate func pasteSelectedItem(plainText: Bool = false) {
         let row = tableView.selectedRow
         guard filteredItems.indices.contains(row) else { return }
-        guard writeToPasteboard(filteredItems[row], plainText: plainText) else { return }
+        let item = filteredItems[row]
+        let effectivePlain = plainText && !item.isImage && !item.isFile
+        guard writeToPasteboard(item, plainText: effectivePlain) else { return }
 
         hide()
 

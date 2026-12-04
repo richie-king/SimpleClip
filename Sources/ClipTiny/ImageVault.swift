@@ -38,6 +38,10 @@ final class ImageVault {
         read(url(for: id, suffix: Self.fullSuffix))
     }
 
+    func thumbnailData(for id: UUID) -> Data? {
+        read(url(for: id, suffix: Self.thumbnailSuffix))
+    }
+
     func image(for id: UUID) -> NSImage? {
         pngData(for: id).flatMap(NSImage.init(data:))
     }

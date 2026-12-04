@@ -91,20 +91,37 @@ private final class UIWindowFixture {
     }
 
     func categoryControlsAndShortcuts() throws {
+        let tempFile = directory.appendingPathComponent("notes-archive.md")
+        try "file-body".write(to: tempFile, atomically: true, encoding: .utf8)
+        store.addFile(url: tempFile)
+
         let table = try view(NSTableView.self)
         let filter = try view(NSSegmentedControl.self)
+        #expect(filter.segmentCount == 4)
+        #expect(table.numberOfRows == 4)
+
+        try command("4", keyCode: 21)
+        #expect(filter.selectedSegment == 3)
+        #expect(table.numberOfRows == 1)
+
         try command("3", keyCode: 20)
         #expect(filter.selectedSegment == 2)
         #expect(table.numberOfRows == 0)
+
         try command("2", keyCode: 19)
         #expect(filter.selectedSegment == 1)
         #expect(table.numberOfRows == 3)
+
         try search("hello")
         #expect(table.numberOfRows == 1)
         filter.selectedSegment = 2
         #expect(filter.sendAction(filter.action, to: filter.target))
         #expect(table.numberOfRows == 0)
         try command("1", keyCode: 18)
+        #expect(table.numberOfRows == 1)
+
+        // 文件路径搜索也能命中文件条目
+        try search(directory.lastPathComponent)
         #expect(table.numberOfRows == 1)
     }
 
@@ -238,12 +255,17 @@ private final class UIWindowFixture {
         #expect(field.stringValue.isEmpty)
         #expect(table.numberOfRows == 3)
 
-        // 3. 搜索框为空时按 Command + Delete，删除当前选中的记录，且不会崩溃
+        // 3. 搜索框为空时按 Command + Delete，删除当前选中的记录，且支持 ⌘Z 撤销恢复
+        #expect(panel.performKeyEquivalent(with: deleteEvent))
+        #expect(table.numberOfRows == 2)
+        try command("z", keyCode: 6)
+        #expect(table.numberOfRows == 3)
+
+        // 连续删除全部记录，验证空状态切换与无崩溃
         #expect(panel.performKeyEquivalent(with: deleteEvent))
         #expect(table.numberOfRows == 2)
         #expect(panel.performKeyEquivalent(with: deleteEvent))
         #expect(table.numberOfRows == 1)
-        // 删除最后一条记录，验证空状态切换与无崩溃
         #expect(panel.performKeyEquivalent(with: deleteEvent))
         #expect(table.numberOfRows == 0)
         #expect(table.selectedRow == -1)
@@ -274,6 +296,26 @@ private final class UIWindowFixture {
         // 验证行视图的绘制与高亮
         let rowView = try #require(table.rowView(atRow: 1, makeIfNecessary: true) as? HistoryRowView)
         #expect(rowView.isSelected)
+
+        // 验证右键上下文菜单包含核心操作
+        let rightClick = try #require(NSEvent.mouseEvent(
+            with: .rightMouseDown,
+            location: table.convert(NSPoint(x: row1Rect.midX, y: row1Rect.midY), to: nil),
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 1
+        ))
+        let menu = try #require(table.menu(for: rightClick))
+        let itemTitles = menu.items.map(\.title)
+        #expect(itemTitles.contains("粘贴"))
+        #expect(itemTitles.contains("纯文本粘贴"))
+        #expect(itemTitles.contains("仅复制"))
+        #expect(itemTitles.contains("置顶记录"))
+        #expect(itemTitles.contains("删除记录"))
     }
 }
 

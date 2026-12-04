@@ -1,7 +1,7 @@
 import AppKit
 import ServiceManagement
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let store: HistoryStore
     private let defaults: UserDefaults
 
@@ -20,8 +20,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var historyWindow: HistoryWindowController!
     private var statusItem: NSStatusItem!
 
+    private let blacklistMenu = NSMenu()
+    private var launchAtLoginItem: NSMenuItem!
+    private var clearHistoryItem: NSMenuItem!
+    private var maximumCountMenu: NSMenu!
+    private var positionMenu: NSMenu!
+    private var lastObservedExternalApp: NSRunningApplication?
+    private var workspaceObserver: NSObjectProtocol?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+
+        lastObservedExternalApp = currentExternalApp()
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier != Bundle.main.bundleIdentifier else { return }
+            self?.lastObservedExternalApp = app
+        }
 
         historyWindow = HistoryWindowController(store: store, defaults: defaults)
         monitor = ClipboardMonitor(store: store, defaults: defaults)
@@ -36,8 +55,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let workspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
+        }
         monitor.stop()
         store.flushSync()
+    }
+
+    private func currentExternalApp() -> NSRunningApplication? {
+        guard let front = NSWorkspace.shared.frontmostApplication,
+              front.bundleIdentifier != Bundle.main.bundleIdentifier else {
+            return lastObservedExternalApp
+        }
+        return front
     }
 
     private func configureStatusItem() {
@@ -48,18 +78,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
 
         let menu = NSMenu()
+        menu.delegate = self
+
         let open = NSMenuItem(
-            title: "打开剪贴板历史  ⇧⌘V",
+            title: "打开剪贴板历史",
             action: #selector(openHistory),
-            keyEquivalent: ""
+            keyEquivalent: "V"
         )
+        open.keyEquivalentModifierMask = [.command, .shift]
+        open.image = NSImage(systemSymbolName: "macwindow", accessibilityDescription: nil)
         open.target = self
         menu.addItem(open)
         menu.addItem(.separator())
 
         // 1. 保留条目数
         let maximumCount = NSMenuItem(title: "保留条目数", action: nil, keyEquivalent: "")
-        let maximumCountMenu = NSMenu()
+        maximumCount.image = NSImage(systemSymbolName: "tray.full", accessibilityDescription: nil)
+        maximumCountMenu = NSMenu()
         for count in HistoryStore.availableMaximumCounts {
             let item = NSMenuItem(
                 title: "\(count) 条",
@@ -68,7 +103,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             item.target = self
             item.tag = count
-            item.state = count == store.maximumCount ? .on : .off
             maximumCountMenu.addItem(item)
         }
         maximumCount.submenu = maximumCountMenu
@@ -76,13 +110,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 2. 窗口弹出位置偏好
         let positionItem = NSMenuItem(title: "窗口弹出位置", action: nil, keyEquivalent: "")
-        let positionMenu = NSMenu()
+        positionItem.image = NSImage(systemSymbolName: "uiwindow.split.2x1", accessibilityDescription: nil)
+        positionMenu = NSMenu()
         let modes: [(WindowPositionMode, String)] = [
             (.centerAndRemember, "居中 / 记忆位置"),
             (.followMouse, "跟随鼠标指针"),
             (.followFocusedElement, "跟随输入光标")
         ]
-        let currentMode = defaults.string(forKey: "WindowPositionMode") ?? WindowPositionMode.centerAndRemember.rawValue
         for (mode, label) in modes {
             let item = NSMenuItem(
                 title: label,
@@ -91,7 +125,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             )
             item.target = self
             item.representedObject = mode.rawValue
-            item.state = mode.rawValue == currentMode ? .on : .off
             positionMenu.addItem(item)
         }
         positionItem.submenu = positionMenu
@@ -99,44 +132,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 3. 应用黑名单设置
         let blacklistMenuItem = NSMenuItem(title: "排除应用", action: nil, keyEquivalent: "")
-        let blacklistMenu = NSMenu()
-        let excludeCurrent = NSMenuItem(
-            title: "排除当前前台应用",
-            action: #selector(excludeCurrentFrontApp),
-            keyEquivalent: ""
-        )
-        excludeCurrent.target = self
-        blacklistMenu.addItem(excludeCurrent)
-
-        let clearBlacklist = NSMenuItem(
-            title: "清空已排除应用",
-            action: #selector(clearBlacklistApps),
-            keyEquivalent: ""
-        )
-        clearBlacklist.target = self
-        blacklistMenu.addItem(clearBlacklist)
+        blacklistMenuItem.image = NSImage(systemSymbolName: "eye.slash", accessibilityDescription: nil)
         blacklistMenuItem.submenu = blacklistMenu
         menu.addItem(blacklistMenuItem)
 
         // 4. 开机自启动能力 (SMAppService)
-        let launchAtLogin = NSMenuItem(
+        launchAtLoginItem = NSMenuItem(
             title: "开机启动",
             action: #selector(toggleLaunchAtLogin(_:)),
             keyEquivalent: ""
         )
-        launchAtLogin.target = self
-        launchAtLogin.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        menu.addItem(launchAtLogin)
+        launchAtLoginItem.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
+        launchAtLoginItem.target = self
+        menu.addItem(launchAtLoginItem)
 
         menu.addItem(.separator())
 
-        let clear = NSMenuItem(
+        clearHistoryItem = NSMenuItem(
             title: "清空历史",
             action: #selector(clearHistory),
             keyEquivalent: ""
         )
-        clear.target = self
-        menu.addItem(clear)
+        clearHistoryItem.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
+        clearHistoryItem.target = self
+        menu.addItem(clearHistoryItem)
 
         menu.addItem(.separator())
 
@@ -150,6 +169,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.menu = menu
     }
 
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        maximumCountMenu.items.forEach {
+            $0.state = $0.tag == store.maximumCount ? .on : .off
+        }
+
+        let currentMode = defaults.string(forKey: "WindowPositionMode")
+            ?? WindowPositionMode.centerAndRemember.rawValue
+        positionMenu.items.forEach {
+            $0.state = ($0.representedObject as? String) == currentMode ? .on : .off
+        }
+
+        launchAtLoginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+
+        let count = store.items.count
+        clearHistoryItem.title = count > 0 ? "清空历史（\(count) 条）" : "清空历史"
+        clearHistoryItem.isEnabled = count > 0
+
+        rebuildBlacklistMenu()
+    }
+
+    private func rebuildBlacklistMenu() {
+        blacklistMenu.removeAllItems()
+        let blacklist = defaults.stringArray(forKey: ClipboardMonitor.blacklistDefaultsKey) ?? []
+
+        if let targetApp = currentExternalApp(), let bundleId = targetApp.bundleIdentifier {
+            let appName = targetApp.localizedName ?? bundleId
+            let alreadyExcluded = blacklist.contains(bundleId)
+            let excludeItem = NSMenuItem(
+                title: alreadyExcluded ? "已排除：\(appName)" : "排除「\(appName)」",
+                action: alreadyExcluded ? nil : #selector(excludeTargetApp(_:)),
+                keyEquivalent: ""
+            )
+            excludeItem.target = self
+            excludeItem.representedObject = bundleId
+            excludeItem.isEnabled = !alreadyExcluded
+            if let icon = targetApp.icon?.copy() as? NSImage {
+                icon.size = NSSize(width: 16, height: 16)
+                excludeItem.image = icon
+            }
+            blacklistMenu.addItem(excludeItem)
+        } else {
+            let emptyApp = NSMenuItem(title: "未检测到前台应用", action: nil, keyEquivalent: "")
+            emptyApp.isEnabled = false
+            blacklistMenu.addItem(emptyApp)
+        }
+
+        if !blacklist.isEmpty {
+            blacklistMenu.addItem(.separator())
+            let header = NSMenuItem(title: "点击移除已排除应用：", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            blacklistMenu.addItem(header)
+
+            for bundleId in blacklist {
+                let item = NSMenuItem(
+                    title: appDisplayName(for: bundleId),
+                    action: #selector(removeExcludedApp(_:)),
+                    keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = bundleId
+                item.state = .on
+                if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleId) {
+                    let icon = NSWorkspace.shared.icon(forFile: appURL.path)
+                    icon.size = NSSize(width: 16, height: 16)
+                    item.image = icon
+                }
+                blacklistMenu.addItem(item)
+            }
+
+            blacklistMenu.addItem(.separator())
+            let clearAll = NSMenuItem(
+                title: "清空全部已排除应用",
+                action: #selector(clearBlacklistApps),
+                keyEquivalent: ""
+            )
+            clearAll.target = self
+            blacklistMenu.addItem(clearAll)
+        }
+    }
+
+    private func appDisplayName(for bundleIdentifier: String) -> String {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) else {
+            return bundleIdentifier
+        }
+        let name = FileManager.default.displayName(atPath: url.path)
+        return name.hasSuffix(".app") ? String(name.dropLast(4)) : name
+    }
+
     @objc private func openHistory() {
         historyWindow.show()
     }
@@ -160,25 +267,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func setMaximumCount(_ sender: NSMenuItem) {
         store.setMaximumCount(sender.tag)
-        sender.menu?.items.forEach {
-            $0.state = $0.tag == store.maximumCount ? .on : .off
-        }
     }
 
     @objc private func setWindowPositionMode(_ sender: NSMenuItem) {
         guard let mode = sender.representedObject as? String else { return }
         defaults.set(mode, forKey: "WindowPositionMode")
-        sender.menu?.items.forEach {
-            $0.state = ($0.representedObject as? String) == mode ? .on : .off
-        }
     }
 
-    @objc private func excludeCurrentFrontApp() {
-        guard let frontApp = NSWorkspace.shared.frontmostApplication,
-              let bundleId = frontApp.bundleIdentifier else { return }
+    @objc private func excludeTargetApp(_ sender: NSMenuItem) {
+        guard let bundleId = sender.representedObject as? String else { return }
         var blacklist = defaults.stringArray(forKey: ClipboardMonitor.blacklistDefaultsKey) ?? []
         if !blacklist.contains(bundleId) {
             blacklist.append(bundleId)
+            defaults.set(blacklist, forKey: ClipboardMonitor.blacklistDefaultsKey)
+        }
+    }
+
+    @objc private func removeExcludedApp(_ sender: NSMenuItem) {
+        guard let bundleId = sender.representedObject as? String else { return }
+        var blacklist = defaults.stringArray(forKey: ClipboardMonitor.blacklistDefaultsKey) ?? []
+        blacklist.removeAll { $0 == bundleId }
+        if blacklist.isEmpty {
+            defaults.removeObject(forKey: ClipboardMonitor.blacklistDefaultsKey)
+        } else {
             defaults.set(blacklist, forKey: ClipboardMonitor.blacklistDefaultsKey)
         }
     }
@@ -192,14 +303,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         do {
             if service.status == .enabled {
                 try service.unregister()
-                sender.state = .off
             } else {
                 try service.register()
-                sender.state = .on
             }
         } catch {
             NSLog("ClipTiny 切换开机启动状态失败：%@", error.localizedDescription)
-            sender.state = service.status == .enabled ? .on : .off
         }
     }
 

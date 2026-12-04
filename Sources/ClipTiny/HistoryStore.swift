@@ -80,6 +80,13 @@ extension HistoryItem {
     var isImage: Bool { kind == .image }
     var isFile: Bool { kind == .file }
 
+    var searchableText: String {
+        if isFile, let filePath, !filePath.isEmpty {
+            return "\(text) \(filePath)"
+        }
+        return text
+    }
+
     var preciseTimestamp: String { preciseTimestampFormatter.string(from: createdAt) }
 
     /// 列表里的单行摘要，换行和制表符换成可见符号。
@@ -273,12 +280,43 @@ final class HistoryStore {
         onChange?()
     }
 
-    func delete(id: UUID) {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+    struct DeletedRecord {
+        let item: HistoryItem
+        let imageCapture: ImageCapture?
+    }
+
+    @discardableResult
+    func delete(id: UUID) -> DeletedRecord? {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return nil }
         let removed = items.remove(at: index)
-        if removed.isImage {
+        var capturedImage: ImageCapture?
+        if removed.isImage,
+           let pngData = images.pngData(for: removed.id),
+           let thumbData = images.thumbnailData(for: removed.id) {
+            capturedImage = ImageCapture(
+                pngData: pngData,
+                thumbnailData: thumbData,
+                pixelWidth: removed.pixelWidth ?? 0,
+                pixelHeight: removed.pixelHeight ?? 0,
+                digest: removed.imageDigest ?? ""
+            )
+            images.remove(id: removed.id)
+        } else if removed.isImage {
             images.remove(id: removed.id)
         }
+        save()
+        onChange?()
+        return DeletedRecord(item: removed, imageCapture: capturedImage)
+    }
+
+    func restore(_ record: DeletedRecord) {
+        if record.item.isImage, let capture = record.imageCapture {
+            guard images.store(id: record.item.id, capture: capture) else { return }
+        }
+        items.removeAll { $0.id == record.item.id }
+        items.insert(record.item, at: 0)
+        sortItems()
+        trim()
         save()
         onChange?()
     }
